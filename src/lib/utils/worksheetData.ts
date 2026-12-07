@@ -13,6 +13,27 @@ import type { CellValue, SheetData } from '../types';
 /** The parts of `XLSX.utils` this module uses. */
 export type WorksheetUtils = Pick<typeof SheetJsUtils, 'decode_range' | 'decode_cell' | 'sheet_to_json'>;
 
+/**
+ * Pad `rows` out to the full `height` × `width` rectangle of the range, with
+ * the same empty string `defval` asks SheetJS for.
+ *
+ * `sheet_to_json` fills a row's gaps from `defval`, but only for rows it built
+ * — and which rows those are depends on how the worksheet was stored. On a
+ * sparse sheet a row the file left completely empty still comes back as a full
+ * row of `defval`; on a dense one it comes back as `[]`, and rows past the last
+ * one the file holds do not come back at all. `SheetData.data` is a rectangle
+ * either way, which is what `getSheetData()` has always handed consumers and
+ * what the grid's renderers index into.
+ */
+function squareOff(rows: CellValue[][], height: number, width: number): void {
+  for (const row of rows) {
+    for (let c = row.length; c < width; c++) row[c] = '';
+  }
+  for (let r = rows.length; r < height; r++) {
+    rows.push(new Array<CellValue>(width).fill(''));
+  }
+}
+
 /** The shape every sheet without cells gets. */
 export function emptySheetData(colWidths: number[] = []): SheetData {
   return { data: [], cols: 0, rows: 0, merges: [], colWidths };
@@ -59,6 +80,8 @@ export function worksheetToSheetData(
     raw: false,
     range: { s: { ...range.s }, e: { ...range.e } },
   }) as CellValue[][];
+
+  squareOff(rawData, range.e.r - range.s.r + 1, range.e.c - range.s.c + 1);
 
   let data: CellValue[][];
   const totalRows = range.e.r + 1;

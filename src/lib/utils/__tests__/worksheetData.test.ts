@@ -176,3 +176,121 @@ describe('worksheetToSheetData — declared range is not trusted', () => {
     expect(convert(ws, resolveSheetLimits({ maxCols: 2 })).tooLarge).toBe(true);
   });
 });
+
+/**
+ * Reading a workbook with `dense: true` must land the viewer in exactly the
+ * same place as reading it sparsely — that is the whole basis for the parser
+ * using it. The features worth pinning are the ones that go through a cell
+ * walk rather than through `sheet_to_json`: the used range, merges that reach
+ * past the data, and hyperlinks.
+ */
+describe('worksheetToSheetData — sparse and dense agree', () => {
+  const limits = resolveSheetLimits(DEFAULT_SHEET_LIMITS);
+
+  /** One workbook, read both ways, as the parser reads it. */
+  function readBothWays(
+    sheets: Record<string, XLSX.WorkSheet>,
+    patch: Record<number, (xml: string) => string> = {},
+  ): { sparse: XLSX.WorkBook; dense: XLSX.WorkBook } {
+    const wb = XLSX.utils.book_new();
+    for (const [name, ws] of Object.entries(sheets)) XLSX.utils.book_append_sheet(wb, ws, name);
+    const written = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+    let zip = unzipSync(new Uint8Array(written));
+    for (const [index, fn] of Object.entries(patch)) {
+      const path = `xl/worksheets/sheet${index}.xml`;
+      zip[path] = new Uint8Array(strToU8(fn(strFromU8(zip[path]))));
+    }
+    const bytes = zipSync(zip);
+    zip = {};
+    return {
+      sparse: XLSX.read(bytes, READ_OPTS),
+      dense: XLSX.read(bytes, { ...READ_OPTS, dense: true }),
+    };
+  }
+
+  function parity(
+    name: string,
+    sheets: Record<string, XLSX.WorkSheet>,
+    patch: Record<number, (xml: string) => string> = {},
+  ): SheetData {
+    const { sparse, dense } = readBothWays(sheets, patch);
+    const fromSparse = worksheetToSheetData(sparse.Sheets[name], XLSX.utils, limits);
+    const fromDense = worksheetToSheetData(dense.Sheets[name], XLSX.utils, limits);
+    expect(fromDense).toEqual(fromSparse);
+    return fromDense;
+  }
+
+  it('agrees on a plain sheet, down to the cell values', () => {
+    const sheet = parity('S', {
+      S: XLSX.utils.aoa_to_sheet([
+        ['Region', 'Qty'],
+        ['EMEA', 12],
+        ['APAC', 7],
+      ]),
+    });
+    expect(sheet.data).toEqual([
+      ['Region', 'Qty'],
+      ['EMEA', '12'],
+      ['APAC', '7'],
+    ]);
+  });
+
+  it('agrees on a sheet whose data starts away from A1', () => {
+    const ws: XLSX.WorkSheet = {};
+    XLSX.utils.sheet_add_aoa(ws, [['Title'], ['EMEA', 12]], { origin: 'C4' });
+    const sheet = parity('S', { S: ws });
+    expect(sheet.rows).toBe(5);
+    expect(sheet.data[3][2]).toBe('Title');
+    expect(sheet.data[4][3]).toBe('12');
+  });
+
+  it('agrees on blank rows inside the range, which each layout reports differently', () => {
+    // A dense read returns nothing at all for a row the file never built;
+    // a sparse read returns a full row of the `defval`. `data` is a rectangle.
+    const ws: XLSX.WorkSheet = {};
+    XLSX.utils.sheet_add_aoa(ws, [['top', 'x']], { origin: 'A1' });
+    XLSX.utils.sheet_add_aoa(ws, [['bottom', 'y']], { origin: 'A6' });
+    const sheet = parity('S', { S: ws });
+    expect(sheet.rows).toBe(6);
+    expect(sheet.data).toHaveLength(6);
+    expect(sheet.data[3]).toEqual(['', '']);
+  });
+
+  it('agrees on the used range when the file over-declares its dimension', () => {
+    const sheet = parity('S', { S: XLSX.utils.aoa_to_sheet([['a', 'b'], ['c', 'd']]) }, {
+      1: setDimension('A1:XFD1048576'),
+    });
+    expect(sheet.rows).toBe(2);
+    expect(sheet.cols).toBe(2);
+  });
+
+  it('agrees on a merge that reaches past the last value', () => {
+    const ws: XLSX.WorkSheet = XLSX.utils.aoa_to_sheet([['Title'], ['a']]);
+    ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 5 } }];
+    const sheet = parity('S', { S: ws }, { 1: setDimension('A1:J20') });
+    expect(sheet.cols).toBe(6);
+    expect(sheet.merges).toEqual([{ s: { r: 0, c: 0 }, e: { r: 0, c: 5 } }]);
+  });
+
+  it('agrees on hyperlinks, which hang off row arrays on a dense sheet', () => {
+    const ws = XLSX.utils.aoa_to_sheet([['home'], ['away']]);
+    ws.A1.l = { Target: 'https://example.com/one', Tooltip: 'one' };
+    ws.A2.l = { Target: 'javascript:alert(1)' };
+    const sheet = parity('S', { S: ws });
+    expect(sheet.hyperlinks).toEqual({ '0,0': { href: 'https://example.com/one', tooltip: 'one' } });
+  });
+
+  it('agrees on column widths read from the file', () => {
+    const ws = XLSX.utils.aoa_to_sheet([['a', 'b', 'c']]);
+    ws['!cols'] = [{ wch: 30 }, { wch: 6, hidden: true }, { wch: 14 }];
+    const sheet = parity('S', { S: ws });
+    expect(sheet.colWidths).toHaveLength(3);
+    expect(sheet.colWidths[0]).toBeGreaterThan(sheet.colWidths[2]);
+  });
+
+  it('agrees that a sheet with no cells is empty', () => {
+    const sheet = parity('S', { S: XLSX.utils.aoa_to_sheet([['x']]) }, { 1: setDimension('C3:D4') });
+    expect(sheet.data).toEqual([]);
+    expect(sheet.rows).toBe(0);
+  });
+});

@@ -16,6 +16,7 @@
  * Kept free of any `xlsx` import so it stays cheap to load and easy to test —
  * the caller passes SheetJS's own `decode_cell` in.
  */
+import { denseRows } from './worksheetCells';
 import type { SheetViewerLimits } from '../types';
 
 /** A 0-based cell address, the shape SheetJS uses. */
@@ -122,9 +123,9 @@ function contains(range: SheetRange, r: number, c: number): boolean {
  * cell counts out to its far corner as well, so a merged title hanging past
  * the last value keeps its full width.
  *
- * Only the keys the sheet object holds are visited (`!`-prefixed metadata keys
- * are skipped), never the range itself. Returns `null` when no real cell falls
- * inside the declared range.
+ * Only cells the sheet object really holds are visited, never the range
+ * itself, in whichever layout SheetJS used — see `./worksheetCells`. Returns
+ * `null` when no real cell falls inside the declared range.
  */
 export function findUsedRange(
   sheet: Readonly<Record<string, unknown>>,
@@ -132,40 +133,46 @@ export function findUsedRange(
   merges: ReadonlyArray<SheetRange> | undefined,
   decodeCell: (address: string) => CellAddress,
 ): SheetRange | null {
-  // Far corner of each merge, keyed by its top-left cell
-  let anchors: Map<string, CellAddress> | null = null;
-  if (merges && merges.length > 0) {
-    anchors = new Map();
-    for (const m of merges) {
-      if (!isAddress(m.s) || !isAddress(m.e)) continue;
-      const key = `${m.s.r},${m.s.c}`;
-      const prev = anchors.get(key);
-      anchors.set(key, {
-        r: Math.max(prev?.r ?? -1, m.e.r),
-        c: Math.max(prev?.c ?? -1, m.e.c),
-      });
-    }
-  }
+  const anchors = mergeAnchors(merges);
 
   let endRow = -1;
   let endCol = -1;
-
-  for (const key in sheet) {
-    if (key.charCodeAt(0) === 33 /* '!' */) continue;
-    const addr = decodeCell(key);
-    if (!isAddress(addr) || !contains(declared, addr.r, addr.c)) continue;
-
-    let r = addr.r;
-    let c = addr.c;
-    if (anchors) {
-      const far = anchors.get(`${r},${c}`);
-      if (far) {
-        r = Math.max(r, far.r);
-        c = Math.max(c, far.c);
-      }
-    }
+  const reach = (r: number, c: number): void => {
     if (r > endRow) endRow = r;
     if (c > endCol) endCol = c;
+  };
+
+  const rows = denseRows(sheet);
+  if (rows) {
+    rows.forEachRow((r, row) => {
+      if (r < declared.s.r || r > declared.e.r) return;
+      // The row's own reach is its last real cell; everything to the left of
+      // that is already covered, so there is no need to walk the whole row.
+      let c = Math.min(row.length - 1, declared.e.c);
+      while (c >= declared.s.c && row[c] === undefined) c--;
+      if (c >= declared.s.c) reach(r, c);
+    });
+  } else {
+    for (const key in sheet) {
+      if (key.charCodeAt(0) === 33 /* '!' */) continue;
+      const addr = decodeCell(key);
+      if (!isAddress(addr) || !contains(declared, addr.r, addr.c)) continue;
+      reach(addr.r, addr.c);
+    }
+  }
+
+  // A merge anchored on a real cell reaches out to its far corner, so a merged
+  // title hanging past the last value keeps its full width. Walking the merges
+  // rather than testing every cell against them costs one lookup per merge.
+  if (anchors) {
+    for (const [key, far] of anchors) {
+      const comma = key.indexOf(',');
+      const r = Number(key.slice(0, comma));
+      const c = Number(key.slice(comma + 1));
+      if (!contains(declared, r, c)) continue;
+      if (!hasCell(sheet, rows, r, c)) continue;
+      reach(far.r, far.c);
+    }
   }
 
   if (endRow < 0) return null;
@@ -174,6 +181,51 @@ export function findUsedRange(
     s: { r: declared.s.r, c: declared.s.c },
     e: { r: Math.min(endRow, declared.e.r), c: Math.min(endCol, declared.e.c) },
   };
+}
+
+/** Far corner of each merge, keyed `"row,col"` by its top-left cell. */
+function mergeAnchors(
+  merges: ReadonlyArray<SheetRange> | undefined,
+): Map<string, CellAddress> | null {
+  if (!merges || merges.length === 0) return null;
+  const anchors = new Map<string, CellAddress>();
+  for (const m of merges) {
+    if (!isAddress(m.s) || !isAddress(m.e)) continue;
+    const key = `${m.s.r},${m.s.c}`;
+    const prev = anchors.get(key);
+    anchors.set(key, {
+      r: Math.max(prev?.r ?? -1, m.e.r),
+      c: Math.max(prev?.c ?? -1, m.e.c),
+    });
+  }
+  return anchors.size > 0 ? anchors : null;
+}
+
+/**
+ * Whether the sheet holds a real cell at `(r, c)`. One lookup either way.
+ *
+ * The sparse layout is keyed by address, so the address has to be built to
+ * ask, and `decode_cell` — the only SheetJS helper this module takes — goes
+ * the wrong way. Encoding a column is three lines, so it is done here rather
+ * than widening what every caller has to pass in.
+ */
+function hasCell(
+  sheet: Readonly<Record<string, unknown>>,
+  rows: ReturnType<typeof denseRows>,
+  r: number,
+  c: number,
+): boolean {
+  if (rows) return rows.at(r, c) !== undefined;
+  return sheet[`${encodeCol(c)}${r + 1}`] !== undefined;
+}
+
+/** 0-based column index to its spreadsheet letters: 0 → A, 26 → AA. */
+function encodeCol(c: number): string {
+  let out = '';
+  for (let n = c; n >= 0; n = Math.floor(n / 26) - 1) {
+    out = String.fromCharCode(65 + (n % 26)) + out;
+  }
+  return out;
 }
 
 /**

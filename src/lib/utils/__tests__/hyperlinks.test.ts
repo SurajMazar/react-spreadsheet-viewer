@@ -154,3 +154,69 @@ describe('worksheetToSheetData — hyperlinks', () => {
     expect(sheet).not.toHaveProperty('hyperlinks');
   });
 });
+
+/**
+ * A dense sheet keeps its cells in row arrays, so a link on `E6` hangs off
+ * `ws[5][4]`, not `ws.E6`. Walking addresses finds nothing there — and finding
+ * nothing is exactly what a sheet with no links looks like, so the loss is
+ * silent.
+ */
+describe('extractHyperlinks — dense worksheets', () => {
+  /** The same workbook read both ways. */
+  function bothLayouts(ws: XLSX.WorkSheet): { sparse: XLSX.WorkSheet; dense: XLSX.WorkSheet } {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Links');
+    const written = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+    return {
+      sparse: XLSX.read(new Uint8Array(written), READ_OPTS).Sheets.Links,
+      dense: XLSX.read(new Uint8Array(written), { ...READ_OPTS, dense: true }).Sheets.Links,
+    };
+  }
+
+  function linkSheet(): XLSX.WorkSheet {
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['Region', 'Site', 'Mail'],
+      ['EMEA', 'emea', 'ops'],
+      ['APAC', 'apac', 'bad'],
+    ]);
+    ws.B2.l = { Target: 'https://emea.example.com', Tooltip: 'EMEA site' };
+    ws.C2.l = { Target: 'mailto:ops@example.com' };
+    ws.B3.l = { Target: 'https://apac.example.com' };
+    ws.C3.l = { Target: 'javascript:alert(1)' };
+    return ws;
+  }
+
+  const expected = {
+    '1,1': { href: 'https://emea.example.com/', tooltip: 'EMEA site' },
+    '1,2': { href: 'mailto:ops@example.com' },
+    '2,1': { href: 'https://apac.example.com/' },
+  };
+
+  it('reads the links off a dense sheet', () => {
+    const { dense } = bothLayouts(linkSheet());
+    const range = XLSX.utils.decode_range(dense['!ref'] as string);
+    expect(extractHyperlinks(dense, range, XLSX.utils.decode_cell)).toEqual(expected);
+  });
+
+  it('reads the same links from either layout, and refuses the same target', () => {
+    const { sparse, dense } = bothLayouts(linkSheet());
+    const range = XLSX.utils.decode_range(sparse['!ref'] as string);
+    const fromSparse = extractHyperlinks(sparse, range, XLSX.utils.decode_cell);
+    expect(fromSparse).toEqual(expected);
+    expect(extractHyperlinks(dense, range, XLSX.utils.decode_cell)).toEqual(fromSparse);
+  });
+
+  it('ignores links outside the range on a dense sheet', () => {
+    const { dense } = bothLayouts(linkSheet());
+    const firstRowOnly = { s: { r: 0, c: 0 }, e: { r: 1, c: 1 } };
+    expect(extractHyperlinks(dense, firstRowOnly, XLSX.utils.decode_cell)).toEqual({
+      '1,1': { href: 'https://emea.example.com/', tooltip: 'EMEA site' },
+    });
+  });
+
+  it('returns undefined for a dense sheet with no links', () => {
+    const { dense } = bothLayouts(XLSX.utils.aoa_to_sheet([['a', 'b'], [1, 2]]));
+    const range = XLSX.utils.decode_range(dense['!ref'] as string);
+    expect(extractHyperlinks(dense, range, XLSX.utils.decode_cell)).toBeUndefined();
+  });
+});

@@ -219,3 +219,84 @@ describe('planSheetBounds', () => {
     expect(plan(ws, undefined, { ...DEFAULT_SHEET_LIMITS, maxCells: 32_767 }).kind).toBe('tooLarge');
   });
 });
+
+/**
+ * The same sheet in every layout SheetJS may hand back.
+ *
+ * `findUsedRange` used to walk `for (const key in sheet)` and decode each key
+ * as an A1 address. On a dense sheet those keys are row indices (or, from
+ * SheetJS 0.20, absent entirely), so the walk found no cells and the sheet
+ * measured as empty — silently, with no error to notice.
+ */
+
+/** Cells at numeric row keys — the dense layout up to SheetJS 0.19. */
+function denseSheetWith(ref: string, ...addresses: string[]): Record<string, unknown> {
+  const ws: Record<string, unknown> = { '!ref': ref };
+  for (const a of addresses) {
+    const { r, c } = decode(a);
+    let row = ws[r] as unknown[] | undefined;
+    if (!row) {
+      row = [];
+      ws[r] = row;
+    }
+    row[c] = { t: 's', v: a };
+  }
+  return ws;
+}
+
+/** Cells in a `!data` array — the dense layout from SheetJS 0.20. */
+function dataSheetWith(ref: string, ...addresses: string[]): Record<string, unknown> {
+  const rows: unknown[][] = [];
+  for (const a of addresses) {
+    const { r, c } = decode(a);
+    if (!rows[r]) rows[r] = [];
+    rows[r][c] = { t: 's', v: a };
+  }
+  return { '!ref': ref, '!data': rows };
+}
+
+const LAYOUTS: ReadonlyArray<[string, (ref: string, ...addresses: string[]) => Record<string, unknown>]> = [
+  ['sparse A1 keys', sheetWith],
+  ['dense row keys (SheetJS <= 0.19)', denseSheetWith],
+  ['dense !data array (SheetJS >= 0.20)', dataSheetWith],
+];
+
+describe.each(LAYOUTS)('findUsedRange — %s', (_layout, build) => {
+  const cases: ReadonlyArray<[string, string, string[], SheetRange[] | undefined, string | null]> = [
+    ['returns the declared range for a fully used sheet', 'A1:C3', ['A1', 'C1', 'B2', 'C3'], undefined, 'A1:C3'],
+    ['keeps an offset start', 'C4:E6', ['C4', 'E6'], undefined, 'C4:E6'],
+    ['keeps the declared start when data begins further in', 'A1:Z100', ['C4', 'D5'], undefined, 'A1:D5'],
+    ['shrinks a huge declared range to the cells held', 'A1:XFD1048576', ['A1', 'B2'], undefined, 'A1:B2'],
+    ['never grows past the declared range', 'A1:B2', ['A1', 'Z99'], undefined, 'A1:A1'],
+    ['returns null when no real cell is inside', 'C3:D4', ['A1'], undefined, null],
+    ['extends to the far corner of a merge on a real cell', 'A1:J10', ['A1', 'A2'], [range('A1:E1')], 'A1:E2'],
+    ['does not extend for a merge on an empty cell', 'A1:J10', ['A1'], [range('B5:J10')], 'A1:A1'],
+    ['clamps a merge-extended range to the declared end', 'A1:C3', ['A1'], [range('A1:Z99')], 'A1:C3'],
+    // The dense reader finds a row's reach from its last cell, so a merge
+    // anchored anywhere else in the row has to be picked up separately.
+    ['extends for a merge anchored before the last cell of its row', 'A1:J10', ['A1', 'E1'], [range('A1:A5')], 'A1:E5'],
+  ];
+
+  it.each(cases)('%s', (_name, ref, addresses, merges, want) => {
+    const found = findUsedRange(build(ref, ...addresses), range(ref), merges, decode);
+    expect(found).toEqual(want === null ? null : range(want));
+  });
+});
+
+describe('findUsedRange — dense sheets are measured, not skipped', () => {
+  it('measures a dense sheet the same as the sparse sheet holding the same cells', () => {
+    const addresses = ['A1', 'C4', 'J40', 'D12'];
+    const sparse = findUsedRange(sheetWith('A1:Z100', ...addresses), range('A1:Z100'), undefined, decode);
+    expect(sparse).toEqual(range('A1:J40'));
+    for (const [, build] of LAYOUTS) {
+      expect(findUsedRange(build('A1:Z100', ...addresses), range('A1:Z100'), undefined, decode)).toEqual(sparse);
+    }
+  });
+
+  it('visits only the rows a dense sheet holds, not every row of the range', () => {
+    // A 1,048,576-row declared range with two rows of data: a layout-blind
+    // walk of the range would not return.
+    const ws = denseSheetWith('A1:C1048576', 'A1', 'B1000000');
+    expect(findUsedRange(ws, range('A1:C1048576'), undefined, decode)).toEqual(range('A1:B1000000'));
+  });
+});
