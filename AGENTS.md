@@ -78,7 +78,7 @@ sheet-viewer/
 │   │   │   └── ViewerContext.tsx  # Zustand store (instance-scoped), Provider, hooks
 │   │   ├── hooks/
 │   │   │   ├── useSourceLoader.ts   # Normalizes source prop → ArrayBuffer
-│   │   │   └── useFileParser.ts     # Parses buffer → sheet data (main thread, async)
+│   │   │   └── useFileParser.ts     # Parses buffer → sheet data (worker, main-thread fallback)
 │   │   ├── components/
 │   │   │   ├── Grid/
 │   │   │   │   ├── VirtualGrid.tsx  # Virtualized spreadsheet grid (row + col virtualizers, resize handles)
@@ -182,10 +182,15 @@ Each `<SheetViewer />` instance gets its own Zustand store, created inside `View
 
 ### Parsing Strategy
 
-Parsing runs on the **main thread** (not a Web Worker) using `async/await` with `requestAnimationFrame` yields between steps. This keeps the UI responsive during parsing while avoiding Worker complexity. The `useFileParser` hook:
+An Excel workbook is parsed in a **Web Worker**, so the tab stays interactive while it happens. `useFileParser` tries the worker once per parse and falls back to this thread only when one cannot be *started* — a `worker-src` CSP that refuses `blob:`, or an environment with no `Worker` (jsdom, SSR). A workbook the worker read and *rejected* is not re-read here: that would freeze the tab and then fail the same way.
 
-1. Dynamically imports `xlsx` (code-split)
-2. Reads the workbook
+Both paths run the same code, `utils/parseWorkbook.ts`, which takes an `onProgress` and a `yieldToHost`. In the worker `yieldToHost` is a no-op (nothing else wants the thread); on the main thread it is a `requestAnimationFrame` boundary. One pipeline, so the CSP-restricted path cannot drift from the one everybody else gets.
+
+CSV stays on the main thread either way: it reads in chunks already, and 18 MB parses in about 100 ms.
+
+The pipeline:
+
+1. Reads the workbook
 3. Processes each sheet (converts to `CellValue[][]`, handles offsets, merges, column widths) — reading only the range the sheet really uses and refusing sheets over `limits` (see §10, "Never trust the declared range")
 4. Reconstructs pivot tables from XLSX internal XML (`pivotReconstructor.ts`)
 5. Extracts embedded chart overlays from XLSX internal XML (`chartExtractor.ts`)
@@ -426,8 +431,27 @@ prevRef.current = source;
 ```
 Instead, rely on the dependency array + cleanup cancellation pattern. This was a real bug that caused the loading UI to freeze at 0%.
 
-### Main Thread Parsing (Not Web Workers)
-Parsing runs on the main thread with `requestAnimationFrame` yields. This was a deliberate choice to avoid Worker complexity and serialization overhead. The trade-off is acceptable because parsing is I/O-bound and the rAF yields keep the UI at ~60fps.
+### Parsing in a Worker
+
+This section used to say parsing stayed on the main thread because "parsing is I/O-bound and the rAF yields keep the UI at ~60fps". **Both halves of that were wrong.** Parsing is CPU-bound, and `XLSX.read` is a *single synchronous call* — the rAF yields sit between pipeline steps and cannot interrupt it. Measured on a 250k × 12 workbook, the old path painted **16 frames in 15.2 s** and blocked the main thread for **14.9 s** of it, with a single 8.1 s freeze. No scrolling, no clicks, not even a spinner that animates.
+
+The worker fixes the freeze, which is the part users feel:
+
+| 250k × 12, 41 MB | main thread | worker |
+|---|---|---|
+| total | 15,187 ms | 10,112 ms |
+| **longest freeze** | **8,067 ms** | **356 ms** |
+| main thread blocked | 14,949 ms | 356 ms |
+| frames painted | 16 | 307 |
+
+The serialization cost the old note worried about is real but small: handing a 3M-cell `ParsedWorkbook` back across `postMessage` costs ~570 ms of main-thread deserialization (~300 ms at 2M cells). That is the 356 ms above, and it is what is left to optimise — not the parse.
+
+**Packaging.** The worker is built standalone and inlined (`?worker&inline` in `workers/parseClient.ts`), reached only through a dynamic `import()`. Vite's own worker emission is unusable for a published library: in lib mode it writes `new Worker(new URL("/assets/worker-<hash>.js", import.meta.url))` — root-absolute and marked `@vite-ignore`, so a consumer's bundler will neither rewrite it nor emit the file. Inlining costs a 362 kB lazy chunk and makes the worker start from a `blob:` URL (hence the CSP fallback), but needs nothing of the consumer: no asset path, no copy step, no bundler config.
+
+Two rules follow:
+
+- **Nothing in `utils/parseWorkbook.ts` or anything it reaches may use a dynamic `import()`.** A worker that code-splits cannot be inlined — Vite fails the build with *"Invalid value iife for option worker.format"*. Keeping `xlsx` out of the library's main chunk is instead the job of the single dynamic import in `useFileParser`, which reaches `parseWorkbook` only on the fallback path.
+- **Nothing in that module may touch the DOM**, including anything imported for types only at runtime.
 
 ### Zoom Scales Geometry, Not a CSS Transform
 Zoom multiplies the sizes the virtualizer measures — column widths, row heights, header bands — and scales grid type/padding through the `--sv-zoom` custom property. It deliberately does **not** wrap the scroll container in `transform: scale()`. Because every measurement stays in real screen pixels, hit testing, scroll offsets, `measurementsCache` and every overlay derived from it (highlight area, copy indicator, merged spans) remain correct at any zoom with no coordinate translation.
@@ -624,7 +648,7 @@ npm publish --otp=<code>    # Requires 2FA OTP from authenticator app
 
 ## 15. Known Limitations & Future Work
 
-- **No Web Worker parsing** — parsing is main-thread with rAF yields. For truly massive files (500k+ rows), a Worker-based approach may be needed.
+- **Parsing blocks for as long as the result takes to deserialize** — the parse itself is in a worker, but handing the result back costs the main thread ~570 ms at 3M cells. Shrinking that means a flatter wire format (typed arrays over arrays of strings), not another thread.
 - **No dark mode** — CSS variables are defined but only light theme values exist.
 - **Freeze panes only through `data`** — `frozenRows`/`frozenCols` on a `SheetInput` are honoured; panes frozen in an `.xlsx` file are not read. The highlight-area anchor (`highlightAreaRef`) is placed in scrolling content coordinates, so over a frozen range it does not follow the pinned cells.
 - **No sort/filter** — data is displayed as-is from the file.

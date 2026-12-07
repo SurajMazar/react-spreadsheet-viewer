@@ -45,6 +45,8 @@ Never reach for `transform: scale()` on the scroll container — it would desync
 
 **`XLSX.read` needs `cellStyles: true`** — without it SheetJS never populates `worksheet['!cols']` and all Excel column widths are silently dropped. Don't remove that option from `useFileParser.ts`.
 
+**Excel parsing runs in a Web Worker.** The shared pipeline is `utils/parseWorkbook.ts`; `workers/parseWorker.ts` runs it off-thread and `useFileParser` falls back to running it here only when a worker cannot be *started* (CSP refusing `blob:`, no `Worker`). Two constraints: **nothing `parseWorkbook.ts` reaches may use a dynamic `import()`** (a worker that code-splits cannot be inlined — the build fails with *"Invalid value iife for option worker.format"*), and nothing it reaches may touch the DOM. Keeping `xlsx` out of the main chunk is the job of the one dynamic import in `useFileParser`. AGENTS.md §10 has the measurements and why Vite's own worker emission is unusable here.
+
 **`XLSX.read` also passes `dense: true`, and that changes how cells are stored.** SheetJS then keeps a worksheet's cells in row arrays (`ws[6][1]`) rather than at A1 addresses (`ws.B7`). `!ref`, `!cols`, `!merges` and `sheet_to_json` are unaffected, but **any code that walks a worksheet's cells must go through `utils/worksheetCells.ts`** (`denseRows(ws)` → a reader, or `null` for the sparse layout). A plain `for (const key in ws)` over A1 addresses does not throw on a dense sheet — it finds nothing and the sheet measures as empty. `SheetData.data` stays a full rectangle: `squareOff` in `worksheetData.ts` pads the rows a dense read leaves ragged, because `getSheetData()` is public API. AGENTS.md §10 has the reasoning and the numbers.
 
 ## Conventions
@@ -66,4 +68,4 @@ Never reach for `transform: scale()` on the scroll container — it would desync
 
 ## Known limitations (see AGENTS.md §15)
 
-Main-thread parsing (no Web Worker), light theme only, freeze panes only via `data` (not read from `.xlsx`), no built-in sort/filter, limited image extraction, hidden columns in `.xlsx` files render at default width (`data.hiddenCols` is honoured), row heights from the file are not preserved, `.xlsx` formulas show cached values (only `data`/typed formulas are evaluated), number formats limited to what Docsumo uses.
+Light theme only, freeze panes only via `data` (not read from `.xlsx`), no built-in sort/filter, limited image extraction, hidden columns in `.xlsx` files render at default width (`data.hiddenCols` is honoured), row heights from the file are not preserved, `.xlsx` formulas show cached values (only `data`/typed formulas are evaluated), number formats limited to what Docsumo uses.

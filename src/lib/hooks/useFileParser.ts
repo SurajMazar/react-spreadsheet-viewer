@@ -2,7 +2,7 @@ import { useCallback, useRef } from 'react';
 import { useViewerStore } from '../context/ViewerContext';
 import { exceedsSheetLimits, resolveSheetLimits, type ResolvedSheetLimits } from '../utils/sheetBounds';
 import { isBlankCsvRow, readCsvRows } from '../utils/csvParser';
-import { worksheetToSheetData } from '../utils/worksheetData';
+import type { ParsedWorkbook } from '../utils/parseWorkbook';
 import type { SheetData, CellValue, SheetViewerLimits } from '../types';
 
 export interface FileParserOptions {
@@ -15,8 +15,13 @@ export interface FileParserOptions {
 /**
  * Hook to manage file parsing.
  *
- * Uses main-thread parsing with dynamic import() for xlsx.
- * requestAnimationFrame is used between steps to keep the UI responsive.
+ * An Excel workbook is parsed in a worker, so the tab stays interactive while
+ * it happens; the main thread only pays for receiving the result. Where a
+ * worker cannot be started — a `worker-src` CSP that refuses `blob:`, a test
+ * environment with no `Worker` — the same pipeline runs here instead, with
+ * `requestAnimationFrame` between its steps. CSV is parsed on this thread
+ * either way: it reads in chunks already and is fast enough not to be worth
+ * the round trip.
  */
 export function useFileParser(
   options: FileParserOptions = {},
@@ -78,6 +83,13 @@ type SetFileDataFn = (payload: {
   chartOverlays?: Record<string, import('../types').ChartOverlay[]>;
 }) => void;
 
+/**
+ * Parse an Excel workbook, in a worker where that is possible.
+ *
+ * The worker path is tried once per parse. Only a failure to *start* it falls
+ * back — a workbook the worker read and rejected is a bad workbook, and
+ * re-reading it here would just freeze the tab before failing the same way.
+ */
 async function parseExcelBuffer(
   buffer: ArrayBuffer,
   fileName: string,
@@ -85,118 +97,31 @@ async function parseExcelBuffer(
   setParseProgress: SetProgressFn,
   setFileData: SetFileDataFn,
 ): Promise<void> {
-  setParseProgress(5, 'Loading parser...');
-  await nextFrame();
+  let parsed: ParsedWorkbook | null = null;
 
-  const XLSX = await import('xlsx');
-
-  setParseProgress(15, 'Reading file...');
-  await nextFrame();
-
-  setParseProgress(25, 'Parsing workbook...');
-  await nextFrame();
-
-  // cellStyles is what makes SheetJS parse `<cols>` into `!cols`; without it the
-  // column widths the author set in Excel are dropped on the floor.
-  //
-  // dense stores cells in row arrays instead of one object property per A1
-  // address, which is the single biggest saving in this pipeline — it skips
-  // building a few million property keys. `!ref`, `!cols` and `!merges` are
-  // unaffected, and `sheet_to_json` reads either layout. Anything else that
-  // walks a worksheet's cells must go through `utils/worksheetCells`.
-  const workbook = XLSX.read(buffer, {
-    type: 'array',
-    cellDates: true,
-    cellNF: true,
-    sheetStubs: true,
-    cellStyles: true,
-    dense: true,
-  });
-
-  setParseProgress(45, 'Processing sheets...');
-  await nextFrame();
-
-  const sheetNames = workbook.SheetNames;
-  const sheets: Record<string, SheetData> = {};
-  const totalSheets = sheetNames.length;
-
-  for (let i = 0; i < totalSheets; i++) {
-    const name = sheetNames[i];
-    const worksheet = workbook.Sheets[name];
-
-    if (!worksheet['!ref']) {
-      sheets[name] = { data: [], cols: 0, rows: 0, merges: [], colWidths: [] };
-      continue;
+  if (typeof Worker !== 'undefined') {
+    try {
+      const { runParseInWorker } = await import('../workers/parseClient');
+      parsed = await runParseInWorker(buffer, fileName, limits, setParseProgress);
+    } catch (err) {
+      if ((err as Error)?.name !== 'WorkerUnavailableError') throw err;
+      console.warn('Parsing in a worker is unavailable, falling back to the main thread:', (err as Error).message);
     }
-
-    // Only the range the sheet really uses is read, and a sheet over `limits`
-    // is marked tooLarge instead of parsed — see utils/sheetBounds.ts.
-    sheets[name] = worksheetToSheetData(worksheet, XLSX.utils, limits);
-
-    const progress = 45 + ((i + 1) / totalSheets) * 45;
-    setParseProgress(progress, `Parsed sheet "${name}"...`);
-    await nextFrame();
   }
 
-  // Reconstruct pivot tables
-  setParseProgress(88, 'Reconstructing pivot tables...');
-  await nextFrame();
-
-  try {
-    const { reconstructPivotTables } = await import('../utils/pivotReconstructor');
-    reconstructPivotTables(buffer, sheets, sheetNames, limits);
-  } catch (err) {
-    console.warn('Pivot reconstruction skipped:', (err as Error).message);
+  if (!parsed) {
+    // Imported here, not at the top: this chunk carries `xlsx` and the three
+    // raw-XML readers, and the worker path never needs them on this thread.
+    const { parseWorkbookBuffer } = await import('../utils/parseWorkbook');
+    parsed = await parseWorkbookBuffer(buffer, fileName, limits, {
+      onProgress: setParseProgress,
+      yieldToHost: async () => {
+        await nextFrame();
+      },
+    });
   }
 
-  await nextFrame();
-
-  // Extract embedded chart overlays
-  setParseProgress(92, 'Extracting charts...');
-  await nextFrame();
-
-  let chartOverlays: Record<string, import('../types').ChartOverlay[]> = {};
-  try {
-    const { extractChartOverlays } = await import('../utils/chartExtractor');
-    chartOverlays = extractChartOverlays(buffer, sheets, sheetNames, limits.maxCells);
-  } catch (err) {
-    console.warn('Chart extraction skipped:', (err as Error).message);
-  }
-
-  // Extract cell styles (background colors, font colors, bold, etc.)
-  setParseProgress(94, 'Extracting styles...');
-  await nextFrame();
-
-  try {
-    const { extractSheetStyles } = await import('../utils/styleExtractor');
-    // A refused sheet shows no grid, so reading its styles is wasted work.
-    const sheetStyles = extractSheetStyles(buffer, sheetNames, (name) => !!sheets[name]?.tooLarge);
-    for (const name of sheetNames) {
-      if (sheetStyles[name] && sheets[name] && !sheets[name].tooLarge) {
-        sheets[name].styles = sheetStyles[name];
-      }
-    }
-  } catch (err) {
-    console.warn('Style extraction skipped:', (err as Error).message);
-  }
-
-  // Extract images (best-effort)
-  const images: Record<string, unknown> = {};
-  try {
-    for (const name of sheetNames) {
-      const ws = workbook.Sheets[name] as Record<string, unknown>;
-      if (ws['!images']) {
-        images[name] = ws['!images'];
-      }
-    }
-  } catch {
-    // Image extraction is optional
-  }
-
-  setParseProgress(97, 'Finalizing...');
-  await nextFrame();
-
-  setFileData({ fileName, sheetNames, sheets, images, chartOverlays });
+  setFileData(parsed);
 }
 
 async function parseCSVText(
