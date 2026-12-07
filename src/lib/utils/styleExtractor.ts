@@ -8,7 +8,8 @@
  *   - xl/styles.xml           → fills, fonts, cellXfs arrays
  *   - xl/worksheets/sheet*.xml → per-cell style index references
  */
-import { unzipSync, strFromU8 } from 'fflate';
+import { strFromU8 } from 'fflate';
+import type { ZipEntries } from './workbookZip';
 import type { CellStyle } from '../types';
 
 // ============================================================
@@ -39,7 +40,6 @@ const DEFAULT_THEME: string[] = [
   '70AD47', // 9: accent6
 ];
 
-type ZipEntries = Record<string, Uint8Array>;
 
 // ============================================================
 // Color resolution
@@ -425,13 +425,13 @@ function extractCellStylesFromSheet(
 // ============================================================
 
 /**
- * Extract cell styles from an XLSX buffer for all sheets.
+ * Extract cell styles from an already-open workbook archive for all sheets.
  *
  * Returns a record keyed by sheet name, where each value is a
  * sparse map of cell styles keyed by "row,col".
  */
 export function extractSheetStyles(
-  buffer: ArrayBuffer,
+  zip: ZipEntries,
   sheetNames: string[],
   /** Sheets to skip (e.g. refused as too large). All of `sheetNames` is still
    *  needed to map names to sheet files, which can go by position. */
@@ -440,8 +440,6 @@ export function extractSheetStyles(
   const result: Record<string, Record<string, CellStyle>> = {};
 
   try {
-    const zip = unzipSync(new Uint8Array(buffer));
-
     // 1. Theme colors
     const theme = parseThemeColors(zip);
 

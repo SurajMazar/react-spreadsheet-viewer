@@ -3,6 +3,7 @@ import { useViewerStore } from '../context/ViewerContext';
 import { exceedsSheetLimits, resolveSheetLimits, type ResolvedSheetLimits } from '../utils/sheetBounds';
 import { isBlankCsvRow, readCsvRows } from '../utils/csvParser';
 import { worksheetToSheetData } from '../utils/worksheetData';
+import type { ZipEntries } from '../utils/workbookZip';
 import type { SheetData, CellValue, SheetViewerLimits } from '../types';
 
 export interface FileParserOptions {
@@ -131,15 +132,33 @@ async function parseExcelBuffer(
     await nextFrame();
   }
 
+  // Pivots, charts and styles all read the workbook's raw XML. Inflating the
+  // archive is the expensive part — on a large sheet far more so than the
+  // reading itself — so it happens once here and the entries are shared.
+  setParseProgress(86, 'Reading workbook contents...');
+  await nextFrame();
+
+  let zip: ZipEntries | null = null;
+  try {
+    const { openWorkbookZip } = await import('../utils/workbookZip');
+    zip = openWorkbookZip(buffer);
+  } catch (err) {
+    // Not a readable zip: SheetJS still gave us cells, so keep what we have
+    // and skip everything that needs the raw XML.
+    console.warn('Reading workbook archive skipped:', (err as Error).message);
+  }
+
   // Reconstruct pivot tables
   setParseProgress(88, 'Reconstructing pivot tables...');
   await nextFrame();
 
-  try {
-    const { reconstructPivotTables } = await import('../utils/pivotReconstructor');
-    reconstructPivotTables(buffer, sheets, sheetNames, limits);
-  } catch (err) {
-    console.warn('Pivot reconstruction skipped:', (err as Error).message);
+  if (zip) {
+    try {
+      const { reconstructPivotTables } = await import('../utils/pivotReconstructor');
+      reconstructPivotTables(zip, sheets, sheetNames, limits);
+    } catch (err) {
+      console.warn('Pivot reconstruction skipped:', (err as Error).message);
+    }
   }
 
   await nextFrame();
@@ -149,28 +168,32 @@ async function parseExcelBuffer(
   await nextFrame();
 
   let chartOverlays: Record<string, import('../types').ChartOverlay[]> = {};
-  try {
-    const { extractChartOverlays } = await import('../utils/chartExtractor');
-    chartOverlays = extractChartOverlays(buffer, sheets, sheetNames, limits.maxCells);
-  } catch (err) {
-    console.warn('Chart extraction skipped:', (err as Error).message);
+  if (zip) {
+    try {
+      const { extractChartOverlays } = await import('../utils/chartExtractor');
+      chartOverlays = extractChartOverlays(zip, sheets, sheetNames, limits.maxCells);
+    } catch (err) {
+      console.warn('Chart extraction skipped:', (err as Error).message);
+    }
   }
 
   // Extract cell styles (background colors, font colors, bold, etc.)
   setParseProgress(94, 'Extracting styles...');
   await nextFrame();
 
-  try {
-    const { extractSheetStyles } = await import('../utils/styleExtractor');
-    // A refused sheet shows no grid, so reading its styles is wasted work.
-    const sheetStyles = extractSheetStyles(buffer, sheetNames, (name) => !!sheets[name]?.tooLarge);
-    for (const name of sheetNames) {
-      if (sheetStyles[name] && sheets[name] && !sheets[name].tooLarge) {
-        sheets[name].styles = sheetStyles[name];
+  if (zip) {
+    try {
+      const { extractSheetStyles } = await import('../utils/styleExtractor');
+      // A refused sheet shows no grid, so reading its styles is wasted work.
+      const sheetStyles = extractSheetStyles(zip, sheetNames, (name) => !!sheets[name]?.tooLarge);
+      for (const name of sheetNames) {
+        if (sheetStyles[name] && sheets[name] && !sheets[name].tooLarge) {
+          sheets[name].styles = sheetStyles[name];
+        }
       }
+    } catch (err) {
+      console.warn('Style extraction skipped:', (err as Error).message);
     }
-  } catch (err) {
-    console.warn('Style extraction skipped:', (err as Error).message);
   }
 
   // Extract images (best-effort)

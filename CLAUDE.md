@@ -45,6 +45,8 @@ Never reach for `transform: scale()` on the scroll container — it would desync
 
 **`XLSX.read` needs `cellStyles: true`** — without it SheetJS never populates `worksheet['!cols']` and all Excel column widths are silently dropped. Don't remove that option from `useFileParser.ts`.
 
+**The raw `.xlsx` archive is inflated once.** `useFileParser` calls `openWorkbookZip(buffer)` (`utils/workbookZip.ts`) and passes the resulting `ZipEntries` to `reconstructPivotTables`, `extractChartOverlays` and `extractSheetStyles`. `fflate`'s `unzipSync` inflates every entry, so a reader that opens the buffer for itself re-inflates the whole sheet XML — tens of megabytes on a large workbook, and more time than its own parsing. A new raw-XML reader takes `ZipEntries` and is called from that same place; don't add another `unzipSync`.
+
 ## Conventions
 
 - **Styling:** plain CSS only, all in `src/lib/styles/sheet-viewer.css`, every class prefixed `sv-`, colors via `--sv-color-*` custom properties (the `theme` prop overrides these). No Tailwind, CSS modules, or CSS-in-JS.

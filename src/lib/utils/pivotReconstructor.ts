@@ -5,7 +5,7 @@
  * then reconstructs the pivot table output using the already-parsed
  * sheet data.
  */
-import { unzipSync, strFromU8 } from 'fflate';
+import { readZipText, type ZipEntries } from './workbookZip';
 import type { SheetData, CellValue } from '../types';
 import { DEFAULT_SHEET_LIMITS, type ResolvedSheetLimits } from './sheetBounds';
 
@@ -46,7 +46,6 @@ interface CacheDef {
   fields: { name: string }[];
 }
 
-type ZipEntries = Record<string, Uint8Array>;
 
 // ============================================================
 // Public API
@@ -60,15 +59,12 @@ type ZipEntries = Record<string, Uint8Array>;
  * file, so it is not trusted to be anywhere near the data.
  */
 export function reconstructPivotTables(
-  buffer: ArrayBuffer,
+  zip: ZipEntries,
   sheets: Record<string, SheetData>,
   sheetNames: string[],
   limits: ResolvedSheetLimits = DEFAULT_SHEET_LIMITS,
 ): Record<string, SheetData> {
   try {
-    const uint8 = new Uint8Array(buffer);
-    const zip = unzipSync(uint8);
-
     const workbookXml = readZipText(zip, 'xl/workbook.xml');
     if (!workbookXml) return sheets;
 
@@ -138,12 +134,6 @@ export function reconstructPivotTables(
 // ============================================================
 // ZIP reading helpers
 // ============================================================
-
-function readZipText(zip: ZipEntries, path: string): string | null {
-  const entry = zip[path];
-  if (!entry) return null;
-  return strFromU8(entry);
-}
 
 // ============================================================
 // XML parsing helpers

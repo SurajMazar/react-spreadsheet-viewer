@@ -5,14 +5,13 @@
  * raw XLSX zip, then returns overlay descriptors that can be rendered
  * as floating chart instances on top of the virtualized grid.
  */
-import { unzipSync, strFromU8 } from 'fflate';
+import { readZipText, type ZipEntries } from './workbookZip';
 import type { SheetData, ChartOverlay, ChartType, ChartSeries, CellValue } from '../types';
 import { DEFAULT_SHEET_LIMITS } from './sheetBounds';
 
 // EMU to pixel conversion (96 DPI)
 const EMU_PER_PX = 9525;
 
-type ZipEntries = Record<string, Uint8Array>;
 
 /**
  * Cells chart references may still read, shared by every chart in the
@@ -41,7 +40,7 @@ interface DrawingAnchor {
  * `resolveReference`.
  */
 export function extractChartOverlays(
-  buffer: ArrayBuffer,
+  zip: ZipEntries,
   sheets: Record<string, SheetData>,
   sheetNames: string[],
   maxCells: number = DEFAULT_SHEET_LIMITS.maxCells,
@@ -50,11 +49,8 @@ export function extractChartOverlays(
   const budget: CellBudget = { remaining: maxCells };
 
   try {
-    const uint8 = new Uint8Array(buffer);
-    const zip = unzipSync(uint8);
-
-    const wbXml = readZip(zip, 'xl/workbook.xml');
-    const wbRels = readZip(zip, 'xl/_rels/workbook.xml.rels');
+    const wbXml = readZipText(zip, 'xl/workbook.xml');
+    const wbRels = readZipText(zip, 'xl/_rels/workbook.xml.rels');
     if (!wbXml || !wbRels) return overlays;
 
     const sheetRIdMap = parseAttrs(wbXml, /name="([^"]*)"[^>]*r:id="([^"]*)"/g);
@@ -66,7 +62,7 @@ export function extractChartOverlays(
       const sheetFile = rIdToTarget[rId];
       if (!sheetFile) continue;
 
-      const sheetXml = readZip(zip, `xl/${sheetFile}`);
+      const sheetXml = readZipText(zip, `xl/${sheetFile}`);
       if (!sheetXml) continue;
 
       const drawingMatch = sheetXml.match(/drawing\s+r:id="([^"]*)"/);
@@ -74,7 +70,7 @@ export function extractChartOverlays(
       const drawingRId = drawingMatch[1];
 
       const sheetRelsPath = `xl/worksheets/_rels/${sheetFile.split('/').pop()}.rels`;
-      const sheetRels = readZip(zip, sheetRelsPath);
+      const sheetRels = readZipText(zip, sheetRelsPath);
       if (!sheetRels) continue;
 
       const sheetRelMap = parseAttrs(sheetRels, /Id="([^"]*)"[^>]*Target="([^"]*)"/g);
@@ -82,14 +78,14 @@ export function extractChartOverlays(
       if (!drawingTarget) continue;
       const drawingPath = resolvePath('xl/worksheets/', drawingTarget);
 
-      const drawingXml = readZip(zip, drawingPath);
+      const drawingXml = readZipText(zip, drawingPath);
       if (!drawingXml) continue;
 
       const anchors = parseDrawingAnchors(drawingXml);
       if (anchors.length === 0) continue;
 
       const drawingRelsPath = drawingPath.replace(/([^/]+)$/, '_rels/$1.rels');
-      const drawingRels = readZip(zip, drawingRelsPath);
+      const drawingRels = readZipText(zip, drawingRelsPath);
       const drawingRelMap = drawingRels
         ? parseAttrs(drawingRels, /Id="([^"]*)"[^>]*Target="([^"]*)"/g)
         : {};
@@ -102,7 +98,7 @@ export function extractChartOverlays(
         if (!chartTarget) continue;
         const chartPath = resolvePath(drawingPath.replace(/[^/]+$/, ''), chartTarget);
 
-        const chartXml = readZip(zip, chartPath);
+        const chartXml = readZipText(zip, chartPath);
         if (!chartXml) continue;
 
         const chartDef = parseChartXml(chartXml, sheets, sheetName, budget);
@@ -133,11 +129,6 @@ export function extractChartOverlays(
 // ================================================================
 // ZIP / path helpers
 // ================================================================
-
-function readZip(zip: ZipEntries, path: string): string | null {
-  const entry = zip[path];
-  return entry ? strFromU8(entry) : null;
-}
 
 function resolvePath(base: string, relative: string): string {
   const baseParts = base.split('/').filter(Boolean);
