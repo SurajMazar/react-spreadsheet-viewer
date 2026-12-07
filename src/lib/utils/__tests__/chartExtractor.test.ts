@@ -1,10 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { zipSync, strToU8 } from 'fflate';
+import { strToU8 } from 'fflate';
 import { extractChartOverlays } from '../chartExtractor';
+import type { ZipEntries } from '../workbookZip';
 import type { SheetData } from '../../types';
 
-/** A minimal .xlsx zip holding one sheet with one bar chart per `valRefs` entry. */
-function chartWorkbook(valRefs: string[]): ArrayBuffer {
+/** The entries of a minimal .xlsx holding one sheet with one bar chart per `valRefs` entry. */
+function chartWorkbook(valRefs: string[]): ZipEntries {
   const u8 = (s: string) => new Uint8Array(strToU8(s));
   const files: Record<string, Uint8Array> = {
     'xl/workbook.xml': u8('<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'),
@@ -30,8 +31,7 @@ function chartWorkbook(valRefs: string[]): ArrayBuffer {
       `<c:chartSpace><c:barChart><c:ser><c:tx><c:v>S</c:v></c:tx><c:val><c:numRef><c:f>${ref}</c:f></c:numRef></c:val></c:ser></c:barChart></c:chartSpace>`,
     );
   });
-  const zipped = zipSync(files);
-  return zipped.buffer.slice(zipped.byteOffset, zipped.byteOffset + zipped.byteLength) as ArrayBuffer;
+  return files;
 }
 
 const sheet: SheetData = {

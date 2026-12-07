@@ -116,7 +116,8 @@ sheet-viewer/
 │   │   │   ├── download.ts          # Export as XLSX or CSV
 │   │   │   ├── pivotReconstructor.ts # Reconstruct pivot tables from XLSX XML
 │   │   │   ├── chartExtractor.ts    # Extract embedded charts from XLSX XML
-│   │   │   └── styleExtractor.ts    # Extract cell styles from XLSX XML
+│   │   │   ├── styleExtractor.ts    # Extract cell styles from XLSX XML
+│   │   │   └── workbookZip.ts       # One shared unzip of the .xlsx archive
 │   │   ├── styles/
 │   │   │   └── sheet-viewer.css     # All component styles (CSS custom properties)
 │   │   └── __tests__/
@@ -186,9 +187,11 @@ Parsing runs on the **main thread** (not a Web Worker) using `async/await` with 
 1. Dynamically imports `xlsx` (code-split)
 2. Reads the workbook
 3. Processes each sheet (converts to `CellValue[][]`, handles offsets, merges, column widths) — reading only the range the sheet really uses and refusing sheets over `limits` (see §10, "Never trust the declared range")
-4. Reconstructs pivot tables from XLSX internal XML (`pivotReconstructor.ts`)
-5. Extracts embedded chart overlays from XLSX internal XML (`chartExtractor.ts`)
-6. Reports progress (0-100%) to the store at each step
+4. Inflates the raw `.xlsx` archive **once** (`openWorkbookZip` in `workbookZip.ts`) and shares the entries with every reader below
+5. Reconstructs pivot tables from XLSX internal XML (`pivotReconstructor.ts`)
+6. Extracts embedded chart overlays from XLSX internal XML (`chartExtractor.ts`)
+7. Extracts cell styles from XLSX internal XML (`styleExtractor.ts`)
+8. Reports progress (0-100%) to the store at each step
 
 ### Virtualization
 
@@ -444,9 +447,12 @@ SheetJS only parses `<cols>` into `worksheet['!cols']` when the workbook is read
 A sheet's `!ref` is the file's own `<dimension ref>`, and `sheet_to_json` with `defval` + `blankrows` materialises every cell of it — a 1 KB file declaring `A1:XFD1048576` used to allocate ~17 billion cells and kill the tab. `utils/sheetBounds.ts` instead scans the cell keys the worksheet object holds (bounded by the file's real content), keeps the declared start, shrinks the end to the last real row/col (a merge anchored on a real cell counts to its far corner) and never grows past the declared end. `worksheetData.ts` passes that range to `sheet_to_json` via its `range` option (the worksheet is not mutated), clips `!merges` to it, and holds rows/cols/cells and the total merged area (the grid expands every merged cell into `mergeMap`) to `limits`. Over budget → `SheetData.tooLarge`, rendered by `SheetTooLarge` in place of `VirtualGrid`. Anything else that walks a file-supplied range needs the same treatment: chart series references share one cell budget (`chartExtractor.ts`), pivot fills are skipped when their location would land outside the limits, and CSV is held to `rows × widest row`.
 
 ### XLSX Internal XML Access
-For features that SheetJS doesn't expose (pivot tables, embedded charts), the raw `.xlsx` ZIP is decompressed with `fflate` and the internal XML files are parsed manually:
+For features that SheetJS doesn't expose (pivot tables, embedded charts, cell styles), the raw `.xlsx` ZIP is decompressed with `fflate` and the internal XML files are parsed manually:
 - `pivotReconstructor.ts` reads `xl/pivotTables/*.xml` and `xl/pivotCache/*.xml`
 - `chartExtractor.ts` reads `xl/charts/*.xml` and `xl/drawings/*.xml`
+- `styleExtractor.ts` reads `xl/styles.xml`, `xl/theme/theme1.xml` and each `xl/worksheets/*.xml`
+
+**The archive is inflated once, by the caller.** All three take a `ZipEntries` map, not an `ArrayBuffer`; `useFileParser` calls `openWorkbookZip(buffer)` and passes the result to each. `fflate`'s `unzipSync` inflates *every* entry, so when these three each opened the buffer for themselves they re-inflated the same sheet XML three times over — on a 24 MB workbook that is 77 MB of XML, three times, and it cost more than the XML parsing they actually do. Measured on that workbook the three together went from 1,711 ms to 1,025 ms; on a 41 MB one, 2,785 ms to 1,579 ms. Any new reader of the raw XML takes the same `ZipEntries` and is called from the same place — do not add another `unzipSync`.
 
 ### CellRange → Pixels
 `getRangeBox(range, rowMeasurements, colMeasurements)` in `src/lib/utils/gridGeometry.ts` is the **canonical** way to convert a `CellRange` into a pixel box. Pass the virtualizers' public `measurementsCache` arrays (`getVirtualItems()` populates them, so call it first). Never multiply by `COL_WIDTH`/`ROW_HEIGHT` — that ignores resized columns/rows. `unionRanges()` in `rangeParser.ts` collapses multiple ranges into one bounding box first.
@@ -573,8 +579,10 @@ npm publish --otp=<code>    # Requires 2FA OTP from authenticator app
 | `src/lib/components/SheetTooLarge.tsx` | ~20 | "This sheet is too large to preview" in place of the grid |
 | `src/lib/utils/clipboard.ts` | ~147 | TSV copy/paste utilities for Excel-compatible clipboard |
 | `src/lib/utils/download.ts` | ~60 | XLSX/CSV export |
+| `src/lib/utils/workbookZip.ts` | ~30 | One `unzipSync` of the archive, shared by every raw-XML reader |
 | `src/lib/utils/pivotReconstructor.ts` | ~438 | Pivot table reconstruction |
 | `src/lib/utils/chartExtractor.ts` | ~315 | Embedded chart extraction |
+| `src/lib/utils/styleExtractor.ts` | ~470 | Cell style extraction from `xl/styles.xml` |
 | `src/lib/styles/sheet-viewer.css` | ~950 | All component styles (incl. --sv-search-match-color, sv-cell-search-match/active) |
 | `src/demo/DemoApp.tsx` | ~280 | Interactive demo with collapsible side panel (4 tabs, all props exposed) |
 | `src/demo/demo.css` | ~310 | Demo styles for side panel layout |
