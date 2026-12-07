@@ -45,6 +45,8 @@ Never reach for `transform: scale()` on the scroll container — it would desync
 
 **`XLSX.read` needs `cellStyles: true`** — without it SheetJS never populates `worksheet['!cols']` and all Excel column widths are silently dropped. Don't remove that option from `useFileParser.ts`.
 
+**`XLSX.read` also passes `dense: true`, and that changes how cells are stored.** SheetJS then keeps a worksheet's cells in row arrays (`ws[6][1]`) rather than at A1 addresses (`ws.B7`). `!ref`, `!cols`, `!merges` and `sheet_to_json` are unaffected, but **any code that walks a worksheet's cells must go through `utils/worksheetCells.ts`** (`denseRows(ws)` → a reader, or `null` for the sparse layout). A plain `for (const key in ws)` over A1 addresses does not throw on a dense sheet — it finds nothing and the sheet measures as empty. `SheetData.data` stays a full rectangle: `squareOff` in `worksheetData.ts` pads the rows a dense read leaves ragged, because `getSheetData()` is public API. AGENTS.md §10 has the reasoning and the numbers.
+
 ## Conventions
 
 - **Styling:** plain CSS only, all in `src/lib/styles/sheet-viewer.css`, every class prefixed `sv-`, colors via `--sv-color-*` custom properties (the `theme` prop overrides these). No Tailwind, CSS modules, or CSS-in-JS.

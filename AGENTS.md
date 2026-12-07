@@ -110,6 +110,7 @@ sheet-viewer/
 │   │   │   ├── autoFit.ts           # Canvas-based column auto-fit measurement
 │   │   │   ├── columnWidths.ts      # Excel !cols → pixel widths
 │   │   │   ├── sheetBounds.ts       # Used-range clamping + parse limits (cell budget)
+│   │   │   ├── worksheetCells.ts    # Reads a worksheet's cells in either SheetJS layout
 │   │   │   ├── worksheetData.ts     # One SheetJS worksheet → SheetData (bounded)
 │   │   │   ├── csvParser.ts         # RFC 4180 CSV reader, resumable in chunks
 │   │   │   ├── clipboard.ts         # TSV + HTML copy/paste with style preservation
@@ -437,11 +438,24 @@ Two consequences to keep in mind when touching the grid:
 
 `ChartOverlays` is the one exception: it anchors in unzoomed grid coordinates, so `VirtualGrid` scales that whole layer with a transform instead.
 
+### `dense: true`, and the Two Worksheet Layouts
+
+`XLSX.read` is given `dense: true`. SheetJS then stores a worksheet's cells in row arrays (`ws[6][1]`) instead of one object property per A1 address (`ws.B7`), which skips building a few million property keys: on a 100k-row × 20-column workbook that is ~18.0 s → ~12.1 s for the whole in-browser load, and 8,162 ms → 4,401 ms for the `XLSX.read` + `worksheetToSheetData` stage on its own (best of 5, fresh process).
+
+`!ref`, `!cols` and `!merges` are unaffected, and `sheet_to_json` reads either layout, so most of the pipeline never notices. **Anything that walks a worksheet's cells does, and it fails silently.** The natural `for (const key in ws)` sees row indices rather than cell addresses, decodes them to nonsense, and reports a sheet with no cells — which is indistinguishable from a genuinely empty sheet, so nothing throws. `planSheetBounds` and `extractHyperlinks` both did exactly this before the flag went on.
+
+`utils/worksheetCells.ts` is the one place that knows the difference. `denseRows(ws)` returns `null` for the sparse layout (walk A1 keys) or a reader for the dense one. It handles both dense layouts SheetJS has shipped: row arrays at numeric keys (through 0.19, which is what this package pins) and a single `!data` array (0.20+), so the upgrade does not reopen the bug. Any new code that reads cells off a worksheet goes through it.
+
+Two consequences worth knowing:
+
+- `findUsedRange` is now O(rows) on a dense sheet, not O(cells): a row's reach is its last real cell, found by scanning back from the end of the array. Merges are then walked once each and their anchors looked up directly, instead of testing every cell against the merge list.
+- `sheet_to_json` fills a row's gaps from `defval` only for rows it built. A row the file left empty comes back as a full row of `defval` from a sparse sheet and as `[]` from a dense one, and trailing empty rows do not come back at all. `squareOff` in `worksheetData.ts` pads `data` back to the full rectangle, because that is what `getSheetData()` has always returned and what the grid's renderers index into.
+
 ### Column Widths Need `cellStyles: true`
 SheetJS only parses `<cols>` into `worksheet['!cols']` when the workbook is read with `cellStyles: true`. Without that flag it is `undefined` and every author-set column width is silently dropped. `src/lib/utils/columnWidths.ts` converts the resulting entries (`wpx` → `wch` → raw `width`) to pixels. Columns the author never sized are left as **holes** in `colWidths`, so they fall back to the viewer's 100px default rather than Excel's narrower 64px one.
 
 ### Never Trust the Declared Range
-A sheet's `!ref` is the file's own `<dimension ref>`, and `sheet_to_json` with `defval` + `blankrows` materialises every cell of it — a 1 KB file declaring `A1:XFD1048576` used to allocate ~17 billion cells and kill the tab. `utils/sheetBounds.ts` instead scans the cell keys the worksheet object holds (bounded by the file's real content), keeps the declared start, shrinks the end to the last real row/col (a merge anchored on a real cell counts to its far corner) and never grows past the declared end. `worksheetData.ts` passes that range to `sheet_to_json` via its `range` option (the worksheet is not mutated), clips `!merges` to it, and holds rows/cols/cells and the total merged area (the grid expands every merged cell into `mergeMap`) to `limits`. Over budget → `SheetData.tooLarge`, rendered by `SheetTooLarge` in place of `VirtualGrid`. Anything else that walks a file-supplied range needs the same treatment: chart series references share one cell budget (`chartExtractor.ts`), pivot fills are skipped when their location would land outside the limits, and CSV is held to `rows × widest row`.
+A sheet's `!ref` is the file's own `<dimension ref>`, and `sheet_to_json` with `defval` + `blankrows` materialises every cell of it — a 1 KB file declaring `A1:XFD1048576` used to allocate ~17 billion cells and kill the tab. `utils/sheetBounds.ts` instead scans the cells the worksheet object really holds (bounded by the file's real content, in whichever layout SheetJS used — see `worksheetCells.ts`), keeps the declared start, shrinks the end to the last real row/col (a merge anchored on a real cell counts to its far corner) and never grows past the declared end. `worksheetData.ts` passes that range to `sheet_to_json` via its `range` option (the worksheet is not mutated), clips `!merges` to it, and holds rows/cols/cells and the total merged area (the grid expands every merged cell into `mergeMap`) to `limits`. Over budget → `SheetData.tooLarge`, rendered by `SheetTooLarge` in place of `VirtualGrid`. Anything else that walks a file-supplied range needs the same treatment: chart series references share one cell budget (`chartExtractor.ts`), pivot fills are skipped when their location would land outside the limits, and CSV is held to `rows × widest row`.
 
 ### XLSX Internal XML Access
 For features that SheetJS doesn't expose (pivot tables, embedded charts), the raw `.xlsx` ZIP is decompressed with `fflate` and the internal XML files are parsed manually:
@@ -567,7 +581,8 @@ npm publish --otp=<code>    # Requires 2FA OTP from authenticator app
 | `src/lib/utils/autoFit.ts` | ~180 | Canvas text measurement + per-column auto-fit width |
 | `src/lib/utils/keyboard.ts` | ~60 | Normalizes `keyboardInteractions` into one flat set of group flags |
 | `src/lib/utils/columnWidths.ts` | ~100 | SheetJS `!cols` → pixel widths (wpx/wch/width, clamped) |
-| `src/lib/utils/sheetBounds.ts` | ~220 | Used range from real cell keys, merge clipping, parse limits (`DEFAULT_SHEET_LIMITS`) |
+| `src/lib/utils/sheetBounds.ts` | ~290 | Used range from the cells really held, merge clipping, parse limits (`DEFAULT_SHEET_LIMITS`) |
+| `src/lib/utils/worksheetCells.ts` | ~95 | Reads a worksheet's cells whichever layout SheetJS stored them in (sparse / dense) |
 | `src/lib/utils/worksheetData.ts` | ~100 | One worksheet → `SheetData`, bounded or marked `tooLarge` |
 | `src/lib/utils/csvParser.ts` | ~110 | RFC 4180 CSV reader (quoted newlines/commas, `""`, CRLF/LF/CR), resumable |
 | `src/lib/components/SheetTooLarge.tsx` | ~20 | "This sheet is too large to preview" in place of the grid |
@@ -682,7 +697,7 @@ Draggable resize handles on column and row headers. Column handles on the right 
 Cells with `wrapText: true` in their `CellStyle` render with `white-space: normal` and word wrapping. The `.sv-cell-text-wrap` CSS class enables multi-line display.
 
 ### Hyperlinks
-Workbook hyperlinks (SheetJS `cell.l`) are read in `worksheetToSheetData` via `extractHyperlinks` (`src/lib/utils/hyperlinks.ts`) into `SheetData.hyperlinks` (sparse, keyed `"row,col"`, type `CellHyperlink`). A workbook is untrusted content, so `getSafeLinkHref` keeps only absolute `http:`/`https:`/`mailto:`/`tel:` targets (checked with the WHATWG URL parser, normalized `href` returned); everything else is dropped and its cell renders as plain text. `Cell` re-checks before rendering `<a target="_blank" rel="noopener noreferrer">`. In edit mode a plain click on a link is `preventDefault`ed (selects the cell); Ctrl/Cmd+click opens it. Only cells SheetJS created are visited, never the declared rectangle. Theme field `linkColor` → `--sv-color-link`.
+Workbook hyperlinks (SheetJS `cell.l`) are read in `worksheetToSheetData` via `extractHyperlinks` (`src/lib/utils/hyperlinks.ts`) into `SheetData.hyperlinks` (sparse, keyed `"row,col"`, type `CellHyperlink`). A workbook is untrusted content, so `getSafeLinkHref` keeps only absolute `http:`/`https:`/`mailto:`/`tel:` targets (checked with the WHATWG URL parser, normalized `href` returned); everything else is dropped and its cell renders as plain text. `Cell` re-checks before rendering `<a target="_blank" rel="noopener noreferrer">`. In edit mode a plain click on a link is `preventDefault`ed (selects the cell); Ctrl/Cmd+click opens it. Only cells SheetJS created are visited, never the declared rectangle — through `worksheetCells.ts`, since on a dense read the links hang off row arrays and a walk over A1 addresses would quietly find none. Theme field `linkColor` → `--sv-color-link`.
 
 ### Cell Comments
 Red triangle indicator in the top-right corner of cells with comments. Hover shows author and text via native `title` attribute. Store action: `setCellComment`. Imperative API: `ref.getCellComment("A1")`, `ref.setCellComment("A1", "text", "author")`. Comment type exported as `CellComment`.

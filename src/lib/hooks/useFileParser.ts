@@ -98,12 +98,19 @@ async function parseExcelBuffer(
 
   // cellStyles is what makes SheetJS parse `<cols>` into `!cols`; without it the
   // column widths the author set in Excel are dropped on the floor.
+  //
+  // dense stores cells in row arrays instead of one object property per A1
+  // address, which is the single biggest saving in this pipeline — it skips
+  // building a few million property keys. `!ref`, `!cols` and `!merges` are
+  // unaffected, and `sheet_to_json` reads either layout. Anything else that
+  // walks a worksheet's cells must go through `utils/worksheetCells`.
   const workbook = XLSX.read(buffer, {
     type: 'array',
     cellDates: true,
     cellNF: true,
     sheetStubs: true,
     cellStyles: true,
+    dense: true,
   });
 
   setParseProgress(45, 'Processing sheets...');

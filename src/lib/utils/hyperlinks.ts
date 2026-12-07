@@ -9,6 +9,7 @@
  * Everything else stays plain text.
  */
 import type { WorkSheet, utils as SheetJsUtils } from 'xlsx';
+import { denseRows } from './worksheetCells';
 import type { CellHyperlink } from '../types';
 import type { SheetRange } from './sheetBounds';
 
@@ -73,6 +74,9 @@ interface SheetJsCellLink {
  *
  * Only cells SheetJS actually created are visited, never the full rectangle,
  * so a sheet that declares a huge range costs no more than its real cells.
+ * That holds for either layout SheetJS may have used: on a sheet read with
+ * `dense: true` the links hang off row arrays rather than `"E6"` keys, and a
+ * walk over addresses would quietly find none.
  */
 export function extractHyperlinks(
   worksheet: WorkSheet,
@@ -81,6 +85,31 @@ export function extractHyperlinks(
 ): Record<string, CellHyperlink> | undefined {
   let links: Record<string, CellHyperlink> | undefined;
 
+  const add = (r: number, c: number, link: SheetJsCellLink): void => {
+    const href = getSafeLinkHref(link.Target);
+    if (!href) return;
+    const hyperlink: CellHyperlink = { href };
+    if (typeof link.Tooltip === 'string' && link.Tooltip.trim() !== '') {
+      hyperlink.tooltip = link.Tooltip;
+    }
+    if (!links) links = {};
+    links[`${r},${c}`] = hyperlink;
+  };
+
+  const rows = denseRows(worksheet as unknown as Record<string, unknown>);
+  if (rows) {
+    const firstCol = Math.max(range.s.c, 0);
+    rows.forEachRow((r, row) => {
+      if (r < range.s.r || r > range.e.r) return;
+      const lastCol = Math.min(row.length - 1, range.e.c);
+      for (let c = firstCol; c <= lastCol; c++) {
+        const link = (row[c] as { l?: SheetJsCellLink } | undefined)?.l;
+        if (link) add(r, c, link);
+      }
+    });
+    return links;
+  }
+
   for (const address of Object.keys(worksheet)) {
     // `!ref`, `!merges`, `!cols`, … are sheet metadata, not cells.
     if (address.charCodeAt(0) === 33 /* ! */) continue;
@@ -88,18 +117,10 @@ export function extractHyperlinks(
     const link = (worksheet[address] as { l?: SheetJsCellLink } | undefined)?.l;
     if (!link) continue;
 
-    const href = getSafeLinkHref(link.Target);
-    if (!href) continue;
-
     const { r, c } = decodeCell(address);
     if (r < range.s.r || r > range.e.r || c < range.s.c || c > range.e.c) continue;
 
-    const hyperlink: CellHyperlink = { href };
-    if (typeof link.Tooltip === 'string' && link.Tooltip.trim() !== '') {
-      hyperlink.tooltip = link.Tooltip;
-    }
-    if (!links) links = {};
-    links[`${r},${c}`] = hyperlink;
+    add(r, c, link);
   }
 
   return links;
