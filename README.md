@@ -845,7 +845,9 @@ Why both a cell and a byte limit: SheetJS parses the whole workbook before any p
 | 3M | 32 MB | 20.2 s | 1.2 GB |
 | 4M | 42 MB | 25.8 s | 1.6 GB |
 
-Parsing runs on the main thread, so the tab is unresponsive for most of that time. Lower the limits for screens where that matters.
+Excel parsing runs in a Web Worker, so the tab stays interactive for almost all of that time — on a 3M-cell workbook the main thread is blocked for about 0.4 s of it, while the result is handed back. Memory is unchanged: the figures above are what the parsed sheet costs once it arrives.
+
+Where a worker cannot be started — a `Content-Security-Policy` whose `worker-src` refuses `blob:`, or a non-browser environment — the same pipeline runs on the main thread instead and the tab is unresponsive for the duration. Lower the limits for screens where that matters.
 
 ---
 
